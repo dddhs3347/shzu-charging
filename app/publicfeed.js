@@ -276,7 +276,8 @@
           name: null,
           status: status,
           power_w: null,
-          busy_since: null,
+          busy_since: status === 'busy' && row[5] && typeof row[5][j] === 'string' &&
+            Date.parse(row[5][j]) <= Date.parse(wire.a) ? row[5][j] : null,
           order_id: null
         });
       }

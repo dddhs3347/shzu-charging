@@ -474,7 +474,7 @@
   var resolvedCloud = resolveCloud();
 
   global.SHZU = {
-    version: '1.0.3',
+    version: '1.4.64',
     storeKey: STORE_KEY,
     campuses: CAMPUSES,
     status: STATUS,
@@ -523,3 +523,6 @@
     trimSlash: trimSlash
   };
 })(window);
+
+window.COMMUNITY_URL = "https://cloud1-d4g3smlr36d6efc55-1530789252.ap-shanghai.app.tcloudbase.com/community";
+

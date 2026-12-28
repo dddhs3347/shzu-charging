@@ -858,18 +858,19 @@
         });
     },
 
-    history: function (campus, hours, bucket) {
+    history: function (campus, hours, bucket, opts) {
+      var o = opts || {};
       var q = '?campus=' + encodeURIComponent(campus || 'all') +
         '&hours=' + encodeURIComponent(hours || 24) +
         '&bucket=' + encodeURIComponent(bucket || '10m') +
         '&ts=' + Date.now();
 
       function take(raw, from) {
-        var h = normalizeHistory(raw, campus, hours);
+        var h = normalizeHistory(raw, campus, hours, o.validOnly);
         h.from_cloud = (from === 'cloud');
         h.from_local = (from === 'local');
         h.origin = from;
-        if (from !== 'local') {
+        if (from !== 'local' && o.cache !== false) {
           cachePut(SHZU.storeKey.history, { key: historyCacheKey(campus, hours, bucket), data: h, at: Date.now() });
         }
         return h;
@@ -1055,12 +1056,15 @@
     return (campus || 'all') + '|' + (hours || 24) + '|' + (bucket || '10m');
   }
 
-  function normalizeHistory(raw, campus, hours) {
+  function normalizeHistory(raw, campus, hours, validOnly) {
     var h = raw || {};
     var points = [];
     for (var i = 0; i < (h.points || []).length; i++) {
       var p = h.points[i] || {};
       if (!p.t) { continue; }
+      // For the overview recommendation, a missing ratio is not a valid numeric zero.
+      if (validOnly && (!(U.num(p.total) > U.num(p.unknown)) ||
+          typeof p.free_ratio !== 'number' || !isFinite(p.free_ratio) || p.free_ratio < 0 || p.free_ratio > 1)) { continue; }
       points.push({
         t: p.t,
         free: U.num(p.free),

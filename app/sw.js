@@ -11,10 +11,10 @@
  *   - CACHE_VERSION 变更时，activate 阶段把旧前缀缓存全部删掉
  *   - 静态资源后台静默更新，最多「旧一个版本」，刷新一次即可自愈
  *   - API 缓存单独命名空间，且有最大年龄，过期直接丢弃，不返回陈旧到离谱的数据
- *   - 页面里点「检查更新」会调 reg.update()，SW 有更新立刻 skipWaiting + clients.claim
+ *   - 浏览器按标准 Service Worker 生命周期自动更新离线资源，无需人工入口
  */
 
-var VERSION = 'v1.4.54';
+var VERSION = 'v1.4.67';
 var SHELL_CACHE = 'shzu-shell-' + VERSION;
 var API_CACHE = 'shzu-api-' + VERSION;
 var API_MAX_AGE = 30 * 60 * 1000;   // API 缓存最多用 30 分钟，再旧就当没有
@@ -31,7 +31,8 @@ var SHELL_ASSETS = [
   './inflate.js',
   './api.js',
   './publicfeed.js',
-  './app.js',
+  './nav-glass.js',
+  './clock.js', './app.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',

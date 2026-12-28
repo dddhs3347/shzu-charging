@@ -7,11 +7,17 @@
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
-  "display_override": ["standalone", "minimal-ui"],
+  "display_override": [
+    "standalone",
+    "minimal-ui"
+  ],
   "orientation": "portrait",
   "background_color": "#0b0f15",
   "theme_color": "#0e131b",
-  "categories": ["utilities", "navigation"],
+  "categories": [
+    "utilities",
+    "navigation"
+  ],
   "prefer_related_applications": false,
   "icons": [
     {
@@ -39,12 +45,6 @@
       "short_name": "历史",
       "url": "./index.html#history",
       "description": "查看 24 小时空闲率趋势"
-    },
-    {
-      "name": "设置数据源",
-      "short_name": "设置",
-      "url": "./index.html#settings",
-      "description": "修改 relay 地址与刷新间隔"
     }
   ]
 }

@@ -1,4 +1,4 @@
-/* app.js — 应用主逻辑：路由 / 渲染 / 刷新 / 下拉 / 设置
+/* app.js — 网页查询：路由 / 渲染 / 刷新 / 下拉
  * 依赖全局：SHZU(config.js) → SHZU.util(util.js) → SHZU.charts(charts.js) → SHZU.api(api.js)
  */
 (function (global) {
@@ -33,6 +33,10 @@
   var BUFFER_KEY = 'shzu.buffer.v1';
   var BUFFER_MAX = 96;
   var BUFFER_MIN_GAP_MS = 25 * 1000;
+  var HOUR_WINDOW_MS = 24 * 60 * 60 * 1000;
+  var HOUR_CACHE_PREFIX = 'shzu.home.hour.v1.';
+  var HOUR_REFRESH_MS = 5 * 60 * 1000;
+  var HOUR_RETRY_MS = 60 * 1000;
 
   var state = {
     snapshot: null,
@@ -50,6 +54,7 @@
       campus: 'all', hours: 24, bucket: '10m',
       data: null, loading: false, error: null, fromCache: false
     },
+    homeHour: { campus: 'all', records: Object.create(null) },
     settings: SHZU.loadSettings(),
     timer: null,
     buffer: [],
@@ -372,13 +377,12 @@
     home: 'view-home',
     ports: 'view-ports',
     source: 'view-source',
-    history: 'view-history',
-    campus: 'view-campus',
-    settings: 'view-settings'
+    history: 'view-history', settings:'view-settings',
+    campus: 'view-campus'
   };
 
   /* hash 规则：
-   *   #home / #ports / #history / #settings
+   *   #home / #ports / #history
    *   #campus/<campusId>
    *   #source/<sourceId>                       ← 数据源详情
    * 端口表的数据源/校区筛选不进 hash：它是视图内的筛选态，进 hash 会让
@@ -397,34 +401,201 @@
     var v = parts[0];
     if (v === 'campus') { return { view: 'campus', campusId: parts[1] || null }; }
     if (v === 'source') { return { view: 'source', campusId: parts[1] || null }; }
-    if (VIEW_IDS[v]) { return { view: v, campusId: null }; }
+    if (Object.prototype.hasOwnProperty.call(VIEW_IDS, v)) { return { view: v, campusId: null }; }
     return { view: 'home', campusId: null };
   }
 
-  /* 悬浮胶囊底栏的滑块位置：把「可见 tab 里有几个、当前是第几个」
-   * 写进 CSS 变量 --tab-count / --tab-index，CSS 里靠 translateX 滑动。
-   * 用 hidden 判断可见性 —— 设置页那个按钮保留了节点但 hidden，不能算进宽度。 */
+  var NAV_MASKS = ['sheetMask', 'confirmMask', 'rateLimitMask', 'guideMask'];
+  var webTabGesture = null;
+  var suppressedTabClick = null;
+  var TAB_DRAG_SLOP = 8;
+  var navMotion = { position: null, target: 0, frame: 0, count: 4 };
+
+  function primaryTabFor(view) {
+    if (view === 'campus' || view === 'source') { return 'home'; }
+    return (view === 'home' || view === 'ports' || view === 'history' || view === 'settings') ? view : '';
+  }
+
+  function navigationModalOpen() {
+    if(document.querySelector('#communityDialog[open],#mxPicker[open]'))return true;
+    for (var i = 0; i < NAV_MASKS.length; i++) {
+      var mask = q(NAV_MASKS[i]);
+      if (mask && !mask.hidden) { return true; }
+    }
+    return false;
+  }
+
+  function selectTab(tab) {
+    // An exact same-page tap is a no-op; Overview from a sub-page still goes home.
+    if (!tab || state.view === tab) { return false; }
+    navigate(tab);
+    return true;
+  }
+
+  function paintNavPosition(bar, position) {
+    navMotion.position = position;
+    bar.style.setProperty('--nav-position', position.toFixed(5));
+  }
+
+  function stopNavSpring() {
+    if (!navMotion.frame) { return; }
+    global.cancelAnimationFrame(navMotion.frame);
+    navMotion.frame = 0;
+  }
+
+  function restNavLens(bar, index) {
+    stopNavSpring();
+    navMotion.target = index;
+    var from = navMotion.position;
+    if (from === null || Math.abs(from - index) < .001 ||
+        global.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      paintNavPosition(bar, index);
+      return;
+    }
+    // Closed-form solution of Android spring(dampingRatio=.79f, stiffness=490f), zero initial velocity.
+    var zeta = .79, omega = Math.sqrt(490), wd = omega * Math.sqrt(1 - zeta * zeta);
+    var start = global.performance.now();
+    function tick(now) {
+      var t = Math.max(0, (now - start) * .001);
+      var remaining = Math.exp(-zeta * omega * t) *
+        (Math.cos(wd * t) + zeta * omega / wd * Math.sin(wd * t));
+      if (t >= .40 || (t > .26 && Math.abs((from - index) * remaining) < .001)) {
+        navMotion.frame = 0;
+        paintNavPosition(bar, index);
+        return;
+      }
+      var pos = index + (from - index) * remaining;
+      paintNavPosition(bar, Math.max(0, Math.min(navMotion.count - 1, pos)));
+      navMotion.frame = global.requestAnimationFrame(tick);
+    }
+    navMotion.frame = global.requestAnimationFrame(tick);
+  }
+
+  function resetWebTabGesture(suppressClick, settle) {
+    var gesture = webTabGesture;
+    if (!gesture) { return; }
+    webTabGesture = null;  // releasePointerCapture itself may emit lostpointercapture.
+    if (suppressClick) { suppressedTabClick = { id: gesture.id, time: Date.now() }; }
+    var bar = gesture.bar;
+    if (gesture.preview) { gesture.preview.classList.remove('is-preview'); }
+    bar.removeAttribute('data-pressed');
+    bar.removeAttribute('data-dragging');
+    if (bar.hasPointerCapture && bar.hasPointerCapture(gesture.id)) { bar.releasePointerCapture(gesture.id); }
+    if (settle !== false) { restNavLens(bar, navMotion.target); }
+  }
+
+  function bindWebTabBar(bar) {
+    if (!bar) { return; }
+    U.$$('.tab', bar).forEach(function (tab) {
+      // Keyboard and assistive-technology activation still dispatches a regular click.
+      tab.addEventListener('click', function () { selectTab(tab.getAttribute('data-tab')); });
+    });
+    bar.addEventListener('click', function (event) {
+      if (suppressedTabClick && event.detail && Date.now() - suppressedTabClick.time < 700 &&
+          (event.pointerId === undefined || event.pointerId === suppressedTabClick.id)) {
+        suppressedTabClick = null;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
+    bar.addEventListener('pointerdown', function (event) {
+      if (webTabGesture || event.isPrimary === false || event.button !== 0 || navigationModalOpen()) { return; }
+      var tabs = U.$$('.tab:not([hidden])', bar);
+      if (tabs.length < 2) { return; }
+      var first = tabs[0].getBoundingClientRect();
+      if (first.width <= 0) { return; }
+      stopNavSpring();
+      suppressedTabClick = null;
+      var tapped = Math.max(0, Math.min(tabs.length - 1, Math.floor((event.clientX - first.left) / first.width)));
+      webTabGesture = { bar: bar, id: event.pointerId, x: event.clientX, y: event.clientY,
+        tabs: tabs, slot: first.width, tapped: tapped, anchor: navMotion.position,
+        touch: event.pointerType === 'touch', dragging: false, preview: null };
+      bar.setAttribute('data-pressed', '');
+    });
+
+    function paintGesture(gesture, clientX) {
+      var raw = gesture.anchor + (clientX - gesture.x) / gesture.slot;
+      var position = Math.max(0, Math.min(gesture.tabs.length - 1, raw));
+      var target = Math.round(position);
+      var nearest = gesture.tabs[target];
+      if (gesture.preview !== nearest) {
+        if (gesture.preview) { gesture.preview.classList.remove('is-preview'); }
+        gesture.preview = nearest;
+        nearest.classList.add('is-preview');
+      }
+      paintNavPosition(bar, position);
+      return target;
+    }
+
+    global.addEventListener('pointerdown', function (event) {
+      if (event.pointerType === 'touch' && event.isPrimary === false && webTabGesture && webTabGesture.touch) {
+        resetWebTabGesture(true); // A second finger belongs to pinch zoom, not a tab tap.
+      }
+    }, true);
+    function updateDrag(gesture, event) {
+      if (gesture.dragging) { return true; }
+      var dx = Math.abs(event.clientX - gesture.x), dy = Math.abs(event.clientY - gesture.y);
+      if (Math.max(dx, dy) < TAB_DRAG_SLOP) { return false; }
+      if (dy >= dx) { resetWebTabGesture(true); return false; }
+      gesture.dragging = true;
+      bar.setAttribute('data-dragging', '');
+      if (event.type === 'pointermove' && bar.setPointerCapture) { bar.setPointerCapture(event.pointerId); }
+      return true;
+    }
+    global.addEventListener('pointermove', function (event) {
+      var gesture = webTabGesture;
+      if (!gesture || gesture.id !== event.pointerId) { return; }
+      if (navigationModalOpen()) { resetWebTabGesture(true); return; }
+      if (updateDrag(gesture, event)) { paintGesture(gesture, event.clientX); }
+    });
+    global.addEventListener('pointerup', function (event) {
+      var gesture = webTabGesture;
+      if (!gesture || gesture.id !== event.pointerId) { return; }
+      if (navigationModalOpen()) { resetWebTabGesture(true); return; }
+      var dragging = updateDrag(gesture, event);
+      if (webTabGesture !== gesture) { return; }
+      if (!dragging && !bar.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+        resetWebTabGesture(true);
+        return;
+      }
+      var target = dragging ? paintGesture(gesture, event.clientX) : gesture.tapped;
+      var tab = gesture.tabs[target].getAttribute('data-tab');
+      // navigate commits the target before clearing drag; it never snaps to the old tab.
+      if (!selectTab(tab)) { resetWebTabGesture(true); }
+    });
+    global.addEventListener('pointercancel', function (event) {
+      if (webTabGesture && webTabGesture.id === event.pointerId) { resetWebTabGesture(true); }
+    });
+    bar.addEventListener('lostpointercapture', function (event) {
+      if (event.target === bar && webTabGesture && webTabGesture.id === event.pointerId) { resetWebTabGesture(true); }
+    });
+    global.addEventListener('resize', function () { resetWebTabGesture(true); });
+    global.addEventListener('blur', function () { resetWebTabGesture(true); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) { resetWebTabGesture(true); }
+    });
+  }
+
   function syncTabBar() {
     var bar = q('tabbar');
     if (!bar) { return; }
-    var tabs = U.$$('.tab', bar);
-    var idx = -1;
-    var count = 0;
-    for (var i = 0; i < tabs.length; i++) {
-      if (tabs[i].hidden) { continue; }
-      if (tabs[i].classList.contains('is-active')) { idx = count; }
-      count += 1;
-    }
-    bar.style.setProperty('--tab-count', String(count || 1));
-    bar.style.setProperty('--tab-index', String(idx < 0 ? 0 : idx));
-    // 校区详情/源详情这类子页面没有对应 tab，滑块淡出，别假装停在哪一项上
-    if (idx < 0) { bar.setAttribute('data-glow', 'off'); }
-    else { bar.removeAttribute('data-glow'); }
+    var tabs = U.$$('.tab:not([hidden])', bar);
+    var idx = tabs.findIndex(function (tab) { return tab.classList.contains('is-active'); });
+    navMotion.count = tabs.length || 1;
+    bar.style.setProperty('--tab-count', String(navMotion.count));
+    if (idx < 0) { bar.setAttribute('data-indicator', 'off'); }
+    else { bar.removeAttribute('data-indicator'); }
+    var next = Math.max(0, idx);
+    if (webTabGesture) {
+      resetWebTabGesture(true, false);
+      restNavLens(bar, next);
+    } else if (navMotion.target !== next || navMotion.position === null) { restNavLens(bar, next); }
   }
 
   function navigate(view, campusId, opts) {
     var o = opts || {};
-    if (!VIEW_IDS[view]) { view = 'home'; }
+    if (!Object.prototype.hasOwnProperty.call(VIEW_IDS, view)) { view = 'home'; }
+    if(view==='ports' && (state.view!=='ports'||o.preset)) portMode('list');
     state.view = view;
     // campusId 只服务校区详情；源详情用自己的 state.sourceId，避免两个视图
     // 互相污染对方的上下文（从源详情返回再进校区会串到上一个校区）。
@@ -440,13 +611,14 @@
     // 空/错误状态只在 home 生效
     updateStateBlocks();
 
-    var tabs = U.$$('.tab');
+    var primaryTab = primaryTabFor(view);
+    var tabs = U.$$('#tabbar .tab');
     for (var i = 0; i < tabs.length; i++) {
       var tv = tabs[i].getAttribute('data-tab');
-      var active = (tv === view) || (view === 'campus' && tv === 'home') ||
-        (view === 'source' && tv === 'home');
+      var active = !tabs[i].hidden && (tv === primaryTab || tv === view);
       tabs[i].classList.toggle('is-active', active);
-      tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
+      if (active) { tabs[i].setAttribute('aria-current', 'page'); }
+      else { tabs[i].removeAttribute('aria-current'); }
     }
     syncTabBar();
 
@@ -475,7 +647,7 @@
       renderHistoryView(true);
       // 进历史页时若还没数据就拉一次（避免只改 hash 进来时空白）
       if (state.snapshot && !state.history.data && !state.history.loading) { loadHistory({}); }
-    } else if (view === 'settings') { renderSettings(); }
+    }
     if (o.after) { o.after(); }
   }
 
@@ -492,7 +664,6 @@
     state.timer = setInterval(function () {
       if (document.hidden) { return; }
       if (state.loading) { return; }
-      if (state.view === 'settings') { return; }
       // 双保险：定时器在惩罚期内即便漏了 clear，这里也拦住不发请求
       if (isRateLimited()) { return; }
       loadSnapshot({ silent: true });
@@ -677,6 +848,10 @@
       }
       state.sourceList = list;
       if (dom.sourcesBox) { renderSources(); }
+      if (state.view === 'ports') {
+        scopeOptions(portPanel,flattenPorts(state.snapshot));
+        updatePortFilterState();
+      }
       return list;
     });
   }
@@ -832,6 +1007,7 @@
       // 不可以在叠过的对象上再叠（raw_status 会被覆盖坏掉）。
       state.rawSnapshot = snap;
       rebuildSnapshotWithFeedback();
+      observeClock(snap);
       if (!state.snapshot) { state.snapshot = snap; }
       // SW 用 API 缓存兜底时它仍然是 200，但数据其实是旧的 → 如实标成缓存来源
       state.source = res.source;
@@ -1319,7 +1495,6 @@
     else if (state.view === 'campus') { renderCampus(); }
     else if (state.view === 'source') { renderSourceDetail(state.sourceId); }
     else if (state.view === 'history') { renderHistoryView(false); }
-    else if (state.view === 'settings') { renderSettingsStatus(); }
     updateStateBlocks();
   }
 
@@ -1347,7 +1522,7 @@
       error = true;
       var e = state.lastError;
       errorDesc = '无法从 relay 获取数据：' + (e.message || '未知错误') +
-        '。请检查设置里的数据源地址、确认平板上的 relay 正在运行，或稍后重试。';
+        '。请检查网络连接，或稍后重试。';
     }
 
     var grid = dom.campusGrid;
@@ -1360,7 +1535,8 @@
     // 首页新增的两块（空闲端口 + 端口表入口）也要跟着一起隐藏
     if (dom.btnOpenPorts) { dom.btnOpenPorts.hidden = (empty || error); }
     if (dom.freeSectionHead) { dom.freeSectionHead.hidden = (empty || error); }
-    if (dom.freePorts) { dom.freePorts.hidden = (empty || error); }
+    if (dom.stationFree) { dom.stationFree.hidden = (empty || error); }
+    if (dom.alertsBox && (empty || error)) { dom.alertsBox.hidden = true; }
     if (dom.freePortsMore) { dom.freePortsMore.hidden = (empty || error) || !dom.freePortsMore.textContent; }
 
     dom.emptyState.hidden = !empty;
@@ -1384,13 +1560,14 @@
     if (dom.heroTime) { dom.heroTime.textContent = '正在获取数据…'; }
     if (dom.heroLegend) { dom.heroLegend.innerHTML = ''; }
     if (dom.freeSectionHead) { dom.freeSectionHead.hidden = false; }
-    if (dom.freePorts) {
-      dom.freePorts.hidden = false;
-      dom.freePorts.innerHTML = '';
+    if (dom.stationFree) {
+      dom.stationFree.hidden = false;
+      dom.stationFree.innerHTML = '';
       for (var j = 0; j < 4; j++) {
-        dom.freePorts.appendChild(U.el('div', { class: 'skel fp-skel', 'aria-hidden': 'true' }));
+        dom.stationFree.appendChild(U.el('div', { class: 'skel st-skel', 'aria-hidden': 'true' }));
       }
     }
+    if (dom.alertsBox) { dom.alertsBox.hidden = true; }
     if (dom.freePortsHint) { dom.freePortsHint.textContent = ''; }
     if (dom.freePortsMore) { dom.freePortsMore.hidden = true; }
     if (dom.ctaPortsSub) { dom.ctaPortsSub.textContent = '正在获取端口数据…'; }
@@ -1402,15 +1579,19 @@
   function renderHome() {
     var snap = state.snapshot;
     if (!snap) {
+      loadHomeHours();
       if (state.lastError) { updateStateBlocks(); return; }
       renderSkeletons();
       return;
     }
     renderHero(snap);
     renderSources();
-    renderFreePorts(snap);
+    renderAlerts(snap);
+    renderStationFree(snap);
     renderCampusGrid(snap);
     renderFootnote(snap);
+
+    loadHomeHours();
     updateCampusHint();
     updateStateBlocks();
   }
@@ -1437,12 +1618,10 @@
   function renderHero(snap) {
     var t = snap.totals || U.zeroTotals();
     dom.heroFree.textContent = t.total > 0 ? String(t.free) : '—';
-    dom.heroTotal.textContent = t.total > 0 ? ('/ ' + t.total + ' 个端口') : '/ —';
+    dom.heroTotal.textContent = t.total > 0 ? ('/ ' + t.total) : '/ —';
 
     var timeTxt = snap.data_at ? ('采集 ' + U.fmtClock(snap.data_at) + ' · ' + U.fmtAgo(snap.data_at)) : '无采集时间';
-    if (snap.generated_at && snap.data_at && snap.generated_at !== snap.data_at) {
-      timeTxt += ' · 聚合 ' + U.fmtClock(snap.generated_at);
-    }
+
     dom.heroTime.textContent = timeTxt;
 
     // 空闲率徽标放在采集时间旁边（.hero-meta 这一行），不占大数字的位置 ——
@@ -1491,9 +1670,122 @@
   }
 
   /* ---------------------------------------------------------
-   * 首页：空闲的端口（紧凑列表，点击直达该桩详情）
-   * ------------------------------------------------------- */
-  var HOME_FREE_SHOW = 15;   // 首页最多展示的空闲端口数
+   * 首页：哪个地方还有空位（按站点聚合）
+   * ---------------------------------------------------------
+   * 原来这里是「空闲的端口」逐条列表，最多 15 行。问题实测过：按
+   * 校区 order → 站点名 → 端口序号 排序后，前 15 行常常全是同一个站点
+   * （中区16-17号公寓），用户滑半天看不到别的楼，等于让用户自己做聚合。
+   *
+   * 现在按站点聚合成一行：站点名 + 端口数 + 空闲率 + 空闲数。
+   * 用户真正要判断的是「去哪个地方」，不是「哪个端口编号空着」。
+   */
+  var HOME_STATION_SHOW = 5;
+
+  function renderStationFree(snap) {
+    var wrap = dom.stationFree;
+    if (!wrap) { return; }
+    wrap.innerHTML = '';
+
+    var campuses = U.normalizeCampuses(snap && snap.campuses);
+    var rows = [];
+    for (var i = 0; i < campuses.length; i++) {
+      var c = campuses[i];
+      var stations = c.stations || [];
+      for (var j = 0; j < stations.length; j++) {
+        var st = stations[j];
+        var t = st.totals || {};
+        var total = U.num(t.total);
+        if (!total) { continue; }
+        rows.push({
+          campus: c,
+          station: st,
+          total: total,
+          free: U.num(t.free),
+          offline: U.num(t.offline),
+          unknown: U.num(t.unknown),
+          ratio: ratioOf(t),
+        });
+      }
+    }
+
+    if (dom.freePortsHint) {
+      dom.freePortsHint.textContent = rows.length ? (rows.length + ' 个站点') : '';
+    }
+
+    if (!rows.length) {
+      wrap.appendChild(U.el('div', { class: 'fp-empty', text: '暂无站点数据。' }));
+      if (dom.freePortsMore) { dom.freePortsMore.hidden = true; }
+      return;
+    }
+
+    // 空闲数降序；同数按空闲率高者优先，避免「大站点永远压住小站点」
+    rows.sort(function (a, b) {
+      if (b.free !== a.free) { return b.free - a.free; }
+      var ra = a.ratio === null ? -1 : a.ratio;
+      var rb = b.ratio === null ? -1 : b.ratio;
+      return rb - ra;
+    });
+
+    var shown = rows.slice(0, HOME_STATION_SHOW);
+    var frag = document.createDocumentFragment();
+    for (var k = 0; k < shown.length; k++) {
+      frag.appendChild(stationFreeRow(shown[k]));
+    }
+    wrap.appendChild(frag);
+
+    var more = dom.freePortsMore;
+    if (more) {
+      more.hidden = false;
+      more.textContent = rows.length > shown.length
+        ? '查看全部 ' + rows.length + ' 个站点 ›'
+        : '查看全部端口表 ›';
+    }
+  }
+
+  function stationFreeRow(row) {
+    var cm = U.campusMeta(row.campus.id) || { color: '#7d8798', name: row.campus.name };
+    var cls = row.free === 0 ? ' is-zero' : (row.ratio !== null && row.ratio < 0.25 ? ' is-low' : '');
+
+    var meta = [
+      U.el('span', {}, [U.el('b', { text: String(row.total) }), document.createTextNode(' 端口')]),
+      U.el('span', { text: row.ratio === null ? '空闲率 —' : ('空闲率 ' + U.pct(row.ratio, 0)) }),
+    ];
+    if (row.offline > 0) {
+      meta.push(U.el('span', { class: 'st-bad', text: row.offline + ' 故障' }));
+    }
+    if (row.free === 0) {
+      meta.push(U.el('span', { class: 'st-full', text: '全部占用' }));
+    }
+
+    var btn = U.el('button', {
+      type: 'button',
+      class: 'st-row' + cls,
+      style: '--campus-color:' + cm.color,
+      'aria-label': cm.name + ' ' + row.station.name + ' · 空闲 ' + row.free + ' / ' + row.total,
+    }, [
+      U.el('span', { class: 'st-bar' }),
+      U.el('span', { class: 'st-main' }, [
+        U.el('span', { class: 'st-name', text: row.station.name, title: row.station.name }),
+        U.el('span', { class: 'st-meta' }, meta),
+      ]),
+      U.el('span', { class: 'st-free' }, [
+        document.createTextNode(String(row.free)),
+        U.el('small', { text: ' 空' }),
+      ]),
+    ]);
+    btn.addEventListener('click', function () {
+      // openSheet(station, dev, idx) 需要具体端口。站点卡片没有“某个端口”的概念，
+      // 所以打开该站点第一个空闲端口；全满/无端口时退回第一个端口。
+      var devs = row.station.devices || [];
+      if (!devs.length) { return; }
+      var pick = 0;
+      for (var d = 0; d < devs.length; d++) {
+        if (devs[d].status === 'free') { pick = d; break; }
+      }
+      openSheet(row.station, devs[pick], pick);
+    });
+    return btn;
+  }
 
   // 把 snapshot 摊平成端口列表：每个 station.devices[i] 就是一个端口。
   // 返回 [{campus, station, dev, idx}]
@@ -1515,69 +1807,287 @@
     return out;
   }
 
-  function renderFreePorts(snap) {
-    var wrap = dom.freePorts;
-    if (!wrap) { return; }
-    wrap.innerHTML = '';
+  /* ---------------------------------------------------------
+   * 首页：需要知道的事（故障桩 / 全满站点 / 数据源异常）
+   * ---------------------------------------------------------
+   * 这三类信息都已经在 snapshot 里，但原来首页完全没用上。
+   * 它们恰恰是「要不要现在出门」最关键的部分 ——
+   *   · 故障桩：到了现场才发现坏了，白跑；
+   *   · 全满站点：去了也没位置；
+   *   · 数据源被限流：数字会凭空偏低，看起来像桩全满。
+   * 没有可说的内容时整块隐藏，不占地方。
+   */
+  function renderAlerts(snap) {
+    var box = dom.alertsBox;
+    var list = dom.alertsList;
+    if (!box || !list) { return; }
 
-    var all = flattenPorts(snap);
-    var free = [];
-    for (var i = 0; i < all.length; i++) {
-      if (all[i].dev.status === 'free') { free.push(all[i]); }
+    var items = [];
+    var campuses = U.normalizeCampuses(snap && snap.campuses);
+
+    // 1) 故障桩：按站点聚合，取最集中的两处
+    var bad = [];
+    for (var i = 0; i < campuses.length; i++) {
+      var sts = campuses[i].stations || [];
+      for (var j = 0; j < sts.length; j++) {
+        var off = U.num((sts[j].totals || {}).offline);
+        if (off > 0) { bad.push({ name: sts[j].name, n: off }); }
+      }
+    }
+    if (bad.length) {
+      bad.sort(function (a, b) { return b.n - a.n; });
+      var sum = 0;
+      for (var k = 0; k < bad.length; k++) { sum += bad[k].n; }
+      var top = bad.slice(0, 2).map(function (x) { return x.name + '（' + x.n + ' 个）'; }).join('、');
+      items.push({
+        cls: 'is-warn', ic: '!',
+        text: sum + ' 个故障桩集中在 ' + top + '，到现场可能白跑。',
+      });
     }
 
-    if (dom.freePortsHint) {
-      dom.freePortsHint.textContent = all.length > 0 ? (free.length + ' / ' + all.length + ' 个端口') : '';
+    // 2) 全满站点
+    var full = [];
+    for (var m = 0; m < campuses.length; m++) {
+      var ss = campuses[m].stations || [];
+      for (var n = 0; n < ss.length; n++) {
+        var t = ss[n].totals || {};
+        if (U.num(t.total) > 0 && U.num(t.free) === 0) { full.push(ss[n].name); }
+      }
+    }
+    if (full.length) {
+      items.push({
+        cls: 'is-warn', ic: '!',
+        text: full.length + ' 个站点已全满：' + full.slice(0, 3).join('、') + (full.length > 3 ? ' 等' : '') + '。',
+      });
     }
 
-    if (!free.length) {
-      wrap.appendChild(U.el('div', { class: 'fp-empty', text: all.length > 0 ? '当前没有空闲端口，稍后再看看。' : '暂无端口数据。' }));
-      if (dom.freePortsMore) { dom.freePortsMore.hidden = true; }
+    // 3) 数据源异常：优先用 relay 的 sourceList，其次用 snapshot.sources
+    var badSrc = [];
+    var srcList = state.sourceList;
+    if (srcList && srcList.length) {
+      for (var p = 0; p < srcList.length; p++) {
+        var s = srcList[p];
+        if (s && (s.throttled || s.ok === false)) {
+          badSrc.push(s.name || s.id || '数据源');
+        }
+      }
+    } else if (snap && snap.sources && snap.sources.length) {
+      for (var q2 = 0; q2 < snap.sources.length; q2++) {
+        var s2 = snap.sources[q2];
+        if (s2 && (s2.throttled || s2.ok === false)) {
+          badSrc.push(s2.name || s2.id || '数据源');
+        }
+      }
+    }
+    if (badSrc.length) {
+      items.push({
+        cls: 'is-bad', ic: '!',
+        text: badSrc.join('、') + ' 采集异常，当前空闲数可能偏低。',
+      });
+    } else if (snap && snap.totals && U.num(snap.totals.total) > 0) {
+      items.push({
+        cls: 'is-ok', ic: '✓',
+        text: '数据源采集正常，' + U.num(snap.totals.total) + ' 个端口状态完整。',
+      });
+    }
+
+    if (!items.length) {
+      box.hidden = true;
+      list.innerHTML = '';
       return;
     }
 
-    // 六校区顺序优先，同校区内按站点名，同站点按端口序号 —— 保证每次刷新顺序稳定
-    var shown = free.slice(0, HOME_FREE_SHOW);
+    box.hidden = false;
+    if (dom.alertsHint) { dom.alertsHint.textContent = items.length + ' 条'; }
+    list.innerHTML = '';
     var frag = document.createDocumentFragment();
-    for (var j = 0; j < shown.length; j++) {
-      frag.appendChild(freePortRow(shown[j]));
+    for (var r = 0; r < items.length; r++) {
+      frag.appendChild(U.el('div', { class: 'alert-row ' + items[r].cls }, [
+        U.el('span', { class: 'alert-ic', text: items[r].ic }),
+        U.el('span', { class: 'alert-text', text: items[r].text }),
+      ]));
     }
-    wrap.appendChild(frag);
+    list.appendChild(frag);
+  }
 
-    var more = dom.freePortsMore;
-    if (more) {
-      if (free.length > shown.length) {
-        more.hidden = false;
-        more.textContent = '还有 ' + (free.length - shown.length) + ' 个空闲端口 · 查看全部端口表 ›';
+  /* 首页时段卡固定取过去 24 小时 / 10 分钟，和历史页的筛选及缓存分开。 */
+  function homeHourRecord(campus) {
+    var records = state.homeHour.records;
+    if (records[campus]) { return records[campus]; }
+    var entry = { points: [], at: 0, triedAt: 0, loading: false, failed: false, cached: false };
+    try {
+      var saved = JSON.parse(SHZU.lsGet(HOUR_CACHE_PREFIX + campus) || 'null');
+      if (saved && saved.campus === campus && Array.isArray(saved.points) && saved.at > 0 &&
+          saved.at <= Date.now() && Date.now() - saved.at < HOUR_WINDOW_MS) {
+        entry.points = saved.points;
+        entry.at = saved.at;
+        entry.cached = true;
+      }
+    } catch (e) { /* Local storage unavailable or a malformed record. */ }
+    records[campus] = entry;
+    return entry;
+  }
+
+  function bindHourCampus() {
+    var select = dom.hourCampus;
+    if (!select) { return; }
+    SHZU.campuses.forEach(function (campus) {
+      select.appendChild(U.el('option', { value: campus.id, text: campus.name }));
+    });
+    select.addEventListener('change', function () {
+      var campus = select.value;
+      if (campus !== 'all' && !U.campusMeta(campus)) { return; }
+      state.homeHour.campus = campus;
+      loadHomeHours();
+    });
+  }
+
+  function loadHomeHours() {
+    if (!dom.hourCampus) { return; }
+    var campus = state.homeHour.campus;
+    var entry = homeHourRecord(campus);
+    var now = Date.now();
+    if (entry.loading || now - entry.at < HOUR_REFRESH_MS || now - entry.triedAt < HOUR_RETRY_MS || isRateLimited()) {
+      renderHourBars(entry);
+      return;
+    }
+    entry.loading = true;
+    entry.triedAt = now;
+    renderHourBars(entry);
+    withDeadline(api.history(campus, 24, '10m', { cache: false, validOnly: true }), SNAPSHOT_DEADLINE_MS, '校区历史')
+      .then(function (data) {
+        if (!data || data.campus !== campus || data.hours !== 24 || data.bucket_seconds !== 600 || data.demo) {
+          throw new Error('历史数据范围不匹配');
+        }
+        entry.points = data.points.filter(function (point) {
+          return point.total > 0 && typeof point.free_ratio === 'number' && point.free_ratio >= 0 && point.free_ratio <= 1;
+        }).map(function (point) { return [U.parseTime(point.t), point.free_ratio]; });
+        entry.at = Date.now();
+        entry.failed = false;
+        entry.cached = !!data.from_sw_cache;
+        if (!entry.cached && !data.from_local) {
+          SHZU.lsSet(HOUR_CACHE_PREFIX + campus, JSON.stringify({ campus: campus, at: entry.at, points: entry.points }));
+        }
+      }).catch(function (err) {
+        entry.failed = true;
+        var penalty = rateLimitFromError(err);
+        if (penalty) { enterRateLimit(penalty); }
+      }).then(function () {
+        entry.loading = false;
+        // An older campus response may fill its cache but must never repaint the selected campus.
+        if (state.view === 'home' && state.homeHour.campus === campus) { renderHourBars(entry); }
+      });
+  }
+
+  function chinaHour(time) {
+    return new Date(time + 8 * 60 * 60 * 1000).getUTCHours();
+  }
+
+  function renderHourBars(entry) {
+    var points = entry.points;
+    var now = Date.now();
+    var bucket = [];          // [sum, count] × 24
+    for (var h = 0; h < 24; h++) { bucket.push([0, 0]); }
+
+    for (var i = 0; i < points.length; i++) {
+      var pair = points[i];
+      if (!Array.isArray(pair)) { continue; }
+      var t = pair[0], r = pair[1];
+      if (typeof t !== 'number' || !isFinite(t) || t < now - HOUR_WINDOW_MS || t > now ||
+          typeof r !== 'number' || !isFinite(r) || r < 0 || r > 1) { continue; }
+      var hh = chinaHour(t);
+      bucket[hh][0] += r;
+      bucket[hh][1] += 1;
+    }
+
+    var vals = [];
+    var filled = 0;
+    for (var k = 0; k < 24; k++) {
+      if (bucket[k][1] > 0) {
+        vals.push(bucket[k][0] / bucket[k][1]);
+        filled++;
       } else {
-        more.hidden = false;
-        more.textContent = '查看全部 ' + all.length + ' 个端口 ›';
+        vals.push(null);
+      }
+    }
+
+    dom.hourBars.hidden = !filled;
+    dom.hourAxis.hidden = !filled;
+    var label = filled
+      ? ('近 24 小时 · 北京时间' + (entry.failed || entry.cached ? ' · 缓存' : ''))
+      : (entry.loading ? '正在加载近 24 小时历史…' : '所选校区暂无近 24 小时历史数据');
+    if (dom.hourStatus.textContent !== label) { dom.hourStatus.textContent = label; }
+
+    var nowH = chinaHour(now);
+    var max = 0.0001;
+    for (var m = 0; m < 24; m++) {
+      if (vals[m] !== null && vals[m] > max) { max = vals[m]; }
+    }
+
+    if (!filled) {
+      dom.hourBars.textContent = '';
+    } else {
+      dom.hourBars.innerHTML = '';
+      var frag = document.createDocumentFragment();
+      for (var n = 0; n < 24; n++) {
+        var v = vals[n];
+        var bar = U.el('i', {
+          class: v === null ? 'is-missing' : (n === nowH ? 'is-now' : ''),
+          style: 'height:' + (v === null ? 6 : Math.max(6, (v / max) * 100)) + '%',
+          title: n + ':00 · ' + (v === null ? '无数据' : U.pct(v, 0)),
+        });
+        frag.appendChild(bar);
+      }
+      dom.hourBars.appendChild(frag);
+    }
+
+    // 峰值 / 谷值：只说「什么时候挤」，不说「凌晨最松」
+    // 先用第一个非 null 的小时初始化，否则 vals[0] 为 null 时比较会全部失效
+    // （之前就踩了这个：05:00 明明是最松的，却被标成“最挤”）。
+    var looseH = -1, busyH = -1;   // looseH: 空闲率最高（最宽松）；busyH: 最低（最挤）
+    for (var p2 = 0; p2 < 24; p2++) {
+      if (vals[p2] === null) { continue; }
+      if (looseH < 0 || vals[p2] > vals[looseH]) { looseH = p2; }
+      if (busyH < 0 || vals[p2] < vals[busyH]) { busyH = p2; }
+    }
+    if (dom.hourTip) {
+      if (filled > 1 && looseH !== busyH) {
+        // 措辞要对上数值：peakH 是最挤的小时，配它自己的空闲率；lowH 是最宽松的。
+        // 之前把 lowH 的值写到了「最挤」后面，读起来自相矛盾。
+        // free_ratio 高 = 空位多 = 宽松；低 = 挤。这两个变量名之前写反了，
+        // 导致「最挤 05:00（78%）」这种自相矛盾的输出。
+        dom.hourTip.textContent =
+          '最挤在 ' + pad2(busyH) + ':00 前后（空闲率约 ' + U.pct(vals[busyH], 0) + '），'
+          + '相对宽松在 ' + pad2(looseH) + ':00 前后（约 ' + U.pct(vals[looseH], 0) + '）。';
+      } else {
+        dom.hourTip.textContent = '';
+      }
+    }
+
+    // 对比：同一个小时的历史均值 vs 此刻
+    var histNow = vals[nowH];
+    if (dom.hourHistLab) {
+      dom.hourHistLab.textContent = pad2(nowH) + ':00 历史均值';
+    }
+    if (dom.hourHistVal) {
+      dom.hourHistVal.textContent = histNow === null ? '暂无' : U.pct(histNow, 0);
+    }
+    if (dom.hourNowVal) {
+      var nowRatio = isStaleSnapshot(state.snapshot) ? null : ratioOf(snapshotTotalsFor(state.homeHour.campus));
+      if (nowRatio === null) {
+        dom.hourNowVal.textContent = '暂无';
+        dom.hourNowVal.className = 'cmp-v';
+      } else {
+        var delta = histNow === null ? 0 : nowRatio - histNow;
+        var arrow = delta > 0.02 ? ' ▲' : (delta < -0.02 ? ' ▼' : '');
+        dom.hourNowVal.textContent = U.pct(nowRatio, 0) + arrow;
+        dom.hourNowVal.className = 'cmp-v' + (delta > 0.02 ? ' is-up' : (delta < -0.02 ? ' is-down' : ''));
       }
     }
   }
 
-  function freePortRow(item) {
-    var sm = U.statusMeta(item.dev.status);
-    var cm = U.campusMeta(item.campus.id) || { color: '#7d8798', name: item.campus.name };
-    var label = U.deviceCode(item.dev, item.idx);
-    var btn = U.el('button', {
-      type: 'button',
-      class: 'fp-row',
-      style: '--campus-color:' + cm.color,
-      'aria-label': cm.name + ' ' + item.station.name + ' 端口 ' + label + ' · ' + sm.label
-    }, [
-      U.el('span', { class: 'fp-dot', style: 'background:' + sm.color }),
-      U.el('span', { class: 'fp-main' }, [
-        U.el('span', { class: 'fp-code', text: label }),
-        U.el('span', { class: 'fp-station', text: item.station.name, title: item.station.name })
-      ]),
-      U.el('span', { class: 'fp-campus', text: cm.name }),
-      U.el('span', { class: 'fp-arrow', text: '›' })
-    ]);
-    btn.addEventListener('click', function () {
-      openSheet(item.station, item.dev, item.idx);
-    });
-    return btn;
+  function pad2(n) {
+    return (n < 10 ? '0' : '') + n;
   }
 
   function renderCampusGrid(snap) {
@@ -1604,7 +2114,7 @@
 
     card.appendChild(U.el('div', { class: 'campus-card-top' }, [
       U.el('span', { class: 'campus-name', text: meta.name }),
-      U.el('span', { class: 'campus-badge', text: isEmpty ? '无数据' : stationCount + ' 站' })
+      U.el('span', { class: 'campus-badge', text: '›' })
     ]));
 
     // 空闲 / 总数大字（主指标）+ 空闲率徽标
@@ -1619,17 +2129,19 @@
     // 无数据时不画（留着只会显示「暂无数据」的灰胶囊，纯噪音）。
     var cardRatio = ratioOf(t);
     if (!isEmpty && cardRatio !== null) {
-      card.appendChild(U.el('div', { class: 'campus-ratio-row' }, [
+      numRow.appendChild(U.el('div', { class: 'campus-ratio-row' }, [
         U.el('span', {
           class: 'ratio-pill ratio-pill-sm' + ratioClass(cardRatio),
-          text: ratioLabel(cardRatio)
+          text: U.pct(cardRatio,0)
         })
       ]));
     }
 
     // 堆叠横向条形图
-    var bar = safeChart('stackBar', [{ totals: t, height: 8 }]);
-    if (bar) { card.appendChild(bar); }
+    var percent = Math.min(100, Math.max(0, (cardRatio || 0) * 100));
+    card.appendChild(U.el('div', {class:'mx-track','aria-hidden':'true'}, [
+      U.el('div',{class:'mx-fill',style:'width:'+percent+'%'})
+    ]));
 
     // 迷你趋势：只有观测点攒够、且确实存在波动时才画。
     // 点数太少或数值几乎不变时画出来只是一根多余的横线，容易和上面那根堆叠条混在一起。
@@ -1678,19 +2190,53 @@
    * ========================================================= */
   var PORT_STATUS_FILTERS = [
     { id: 'all', label: '全部' },
-    { id: 'free', label: '仅空闲' },
-    { id: 'busy', label: '仅占用' },
-    { id: 'offline', label: '仅离线' }
+    { id: 'free', label: '空闲' },
+    { id: 'busy', label: '占用' },
+    { id: 'offline', label: '离线' }, { id:'unknown',label:'未知' }
   ];
 
   // 端口行共用的短标签规则（与色块一致，长编码保留在 aria-label 与抽屉里）
   function portLabel(dev, idx) { return cellLabel(dev, idx); }
 
+  var portControlsReady = false;
+  var portView = null;
+
   function renderPorts(rebuildControls) {
-    if (rebuildControls) { buildPortControls(); }
+    observeClock(state.snapshot);renderRank();
+    if (rebuildControls && !portControlsReady) {
+      buildPortControls();
+      portControlsReady = true;
+    }
+    var previous = portView;
+    var sameSnapshot = previous && previous.snapshot === state.snapshot;
+    var all = null;
+    if (!sameSnapshot || previous.sources !== state.sourceList) {
+      all = flattenPorts(state.snapshot);
+
+    }
+    if(portPanel!=='rank')scopeOptions(portPanel,all||flattenPorts(state.snapshot));
     updatePortFilterState();
-    renderPortSummary();
-    renderPortList();
+
+    var filters = state.ports;
+    // 快照和筛选不变时保留列表及横向滚动位置；占用时间仍按当前时钟更新。
+    if (sameSnapshot && previous.campus === filters.campus && previous.status === filters.status &&
+        previous.source === filters.source) {
+      previous.sources = state.sourceList;
+      var now = Date.now();
+      for (var i = 0; i < previous.clocks.length; i++) {
+        var clock = previous.clocks[i];
+        var elapsed = busyTimeText(clock.since, now);
+        if (clock.node.textContent !== elapsed) { clock.node.textContent = elapsed; }
+      }
+      return;
+    }
+    if (!all) { all = flattenPorts(state.snapshot); }
+    var shown = filteredPorts(all);
+    var clocks = [];
+    renderPortSummary(all, shown);
+    renderPortList(shown, clocks);
+    portView = { snapshot: state.snapshot, sources: state.sourceList, campus: filters.campus,
+      status: filters.status, source: filters.source, clocks: clocks };
   }
 
   function buildPortControls() {
@@ -1716,87 +2262,22 @@
       }
     }
 
-    var chips = dom.portCampusChips;
-    if (chips) {
-      chips.innerHTML = '';
-      var items = [{ id: 'all', name: '全校', color: '#eef3fa' }].concat(SHZU.campuses);
-      for (var j = 0; j < items.length; j++) {
-        (function (it) {
-          var btn = U.el('button', {
-            type: 'button',
-            class: 'chip' + (state.ports.campus === it.id ? ' is-active' : ''),
-            role: 'tab',
-            'data-campus': it.id,
-            style: '--chip-color:' + it.color
-          }, [
-            U.el('span', { class: 'chip-dot' }),
-            document.createTextNode(it.name)
-          ]);
-          btn.addEventListener('click', function () {
-            if (state.ports.campus === it.id) { return; }
-            state.ports.campus = it.id;
-            renderPorts(false);
-          });
-          chips.appendChild(btn);
-        })(items[j]);
-      }
-    }
-
-    // ---- 数据源维度（只有多源 relay 的站点带 source_id 时才存在）----
-    // 哪些源要出现在筛选里：优先用 portSourceIds() 扫出来的（= 快照里实际
-    // 出现过的 source_id），而不是 /api/sources 列表 —— 后者可能比快照新，
-    // 列出一个此刻一个端口都没有的源只会让人以为筛选坏了。
-    var srcChips = dom.portSourceChips;
-    if (srcChips) {
-      var ids = portSourceIds();
-      if (ids.length <= 1) {
-        // 只有单源（或者压根没有 source_id）= 这个维度没有意义，整行隐藏
-        srcChips.hidden = true;
-        srcChips.innerHTML = '';
-        if (state.ports.source !== 'all' && ids.indexOf(state.ports.source) < 0) {
-          state.ports.source = 'all';
-        }
-      } else {
-        srcChips.hidden = false;
-        srcChips.innerHTML = '';
-        var opts = [{ id: 'all', name: '全部来源', color: '#eef3fa' }];
-        for (var s = 0; s < ids.length; s++) {
-          opts.push({
-            id: ids[s],
-            name: sourceShortName(ids[s]),
-            color: sourcePickerColor(ids[s])
-          });
-        }
-        for (var t = 0; t < opts.length; t++) {
-          (function (it) {
-            var btn = U.el('button', {
-              type: 'button',
-              class: 'chip' + (state.ports.source === it.id ? ' is-active' : ''),
-              role: 'tab',
-              'data-source': it.id,
-              style: '--chip-color:' + it.color
-            }, [
-              U.el('span', { class: 'chip-dot' }),
-              // 源名可能很长（「充充充充电桩-铭创电子」），套一层 .chip-text 让它在
-              // chip 内部省略而不是把整行撑宽、或让后面的 chip 被容器直接切掉一半。
-              U.el('span', { class: 'chip-text', text: it.name })
-            ]);
-            btn.setAttribute('title', it.name);
-            btn.addEventListener('click', function () {
-              if (state.ports.source === it.id) { return; }
-              state.ports.source = it.id;
-              renderPorts(false);
-            });
-            srcChips.appendChild(btn);
-          })(opts[t]);
-        }
-      }
-    }
   }
 
-  /* 快照里实际出现过的 source_id 列表（保持稳定顺序：按 /api/sources 的顺序
-   * 优先，未列在 sources 里的按出现顺序补在后面）。 */
-  function portSourceIds() {
+  // Populate only the active panel, from the same snapshot as its rows.
+  function scopeOptions(mode,all){
+    var campus=q(mode+'Campus'),source=q(mode+'Source');
+    var names=new Map(),providers=new Map();
+    SHZU.campuses.forEach(c=>names.set(c.id,c.name));
+    portSourceIds(all).forEach(id=>providers.set(id,({shzu:'石大',lvcc:'充充充'})[id]||sourceShortName(id)));
+    fillFilter(campus,names,'全校');fillFilter(source,providers,'全部来源');
+    if(mode==='list'){
+      campus.value=names.has(state.ports.campus)?state.ports.campus:'';
+      source.value=providers.has(state.ports.source)?state.ports.source:'';
+      state.ports.campus=campus.value||'all';state.ports.source=source.value||'all';
+    }
+  }
+  function portSourceIds(all) {
     var seen = {};
     var order = [];
     var list = state.sourceList || [];
@@ -1804,7 +2285,7 @@
       var sid = list[i].source_id;
       if (sid && !seen[sid]) { seen[sid] = true; order.push(sid); }
     }
-    var ports = flattenPorts(state.snapshot);
+    var ports = all || flattenPorts(state.snapshot);
     for (var j = 0; j < ports.length; j++) {
       var psid = ports[j].station.source_id;
       if (psid && !seen[psid]) { seen[psid] = true; order.push(psid); }
@@ -1847,18 +2328,10 @@
     for (var i = 0; i < stBtns.length; i++) {
       stBtns[i].classList.toggle('is-active', stBtns[i].getAttribute('data-status') === state.ports.status);
     }
-    var cpBtns = dom.portCampusChips ? U.$$('#portCampusChips .chip') : [];
-    for (var j = 0; j < cpBtns.length; j++) {
-      cpBtns[j].classList.toggle('is-active', cpBtns[j].getAttribute('data-campus') === state.ports.campus);
-    }
-    var srcBtns = dom.portSourceChips ? U.$$('#portSourceChips .chip') : [];
-    for (var k = 0; k < srcBtns.length; k++) {
-      srcBtns[k].classList.toggle('is-active', srcBtns[k].getAttribute('data-source') === state.ports.source);
-    }
   }
 
-  function filteredPorts() {
-    var all = flattenPorts(state.snapshot);
+  function filteredPorts(all) {
+    all = all || flattenPorts(state.snapshot);
     var out = [];
     for (var i = 0; i < all.length; i++) {
       var it = all[i];
@@ -1875,9 +2348,9 @@
     return out;
   }
 
-  function renderPortSummary() {
-    var all = flattenPorts(state.snapshot);
-    var shown = filteredPorts();
+  function renderPortSummary(all, shown) {
+    all = all || flattenPorts(state.snapshot);
+    shown = shown || filteredPorts();
     state.ports.total = all.length;
     if (dom.portsSummary) {
       dom.portsSummary.textContent = shown.length + ' / ' + all.length + ' 个端口';
@@ -1906,13 +2379,13 @@
     }
   }
 
-  function renderPortList() {
+  function renderPortList(shown, clocks) {
     var wrap = dom.portList;
     if (!wrap) { return; }
     wrap.innerHTML = '';
     state.ports.rendered = 0;
 
-    var shown = filteredPorts();
+    shown = shown || filteredPorts();
     var emptyBox = dom.portsEmpty;
     if (shown.length === 0) {
       if (emptyBox) {
@@ -1952,7 +2425,7 @@
       frag.appendChild(head);
 
       for (var k = 0; k < items.length; k++) {
-        frag.appendChild(portRow(items[k]));
+        frag.appendChild(portRow(items[k], clocks));
       }
     }
     wrap.appendChild(frag);
@@ -1968,7 +2441,11 @@
     return U.statusMeta((dev && dev.status) || fallbackStatus).label;
   }
 
-  function portRow(item) {
+  function busyTimeText(since, now) {
+    return '已占用 ' + (U.fmtDuration(now - since) || '—');
+  }
+
+  function portRow(item, clocks) {
     var dev = item.dev;
     var sm = U.statusMeta(dev.status);
     var label = portLabel(dev, item.idx);
@@ -1976,9 +2453,10 @@
 
     // 右列补充信息：占用显示已占用时长，离线/未知尽量不编造内容
     var extra = '';
+    var since = null;
     if (dev.status === 'busy') {
-      var since = U.parseTime(dev.busy_since);
-      if (since !== null) { extra = '已占用 ' + (U.fmtDuration(Date.now() - since) || '—'); }
+      since = U.parseTime(dev.busy_since);
+      if (since !== null) { extra = busyTimeText(since, Date.now()); }
       else if (dev.order_id) { extra = '订单 ' + dev.order_id; }
     } else if (dev.status === 'free' && dev.power_w) {
       extra = fmtPower(dev.power_w);
@@ -1994,9 +2472,10 @@
       U.el('span', { class: 'port-status-dot', style: 'background:' + sm.color }),
       U.el('span', { class: 'port-code', text: label }),
       U.el('span', { class: 'port-station', text: item.station.name, title: item.station.name }),
-      U.el('span', { class: 'port-status-text', style: 'color:' + sm.color, text: stText }),
+      U.el('span', { class: 'port-status-text', text: stText }),
       U.el('span', { class: 'port-extra', text: extra })
     ]);
+    if (clocks && since !== null) { clocks.push({ node: row.lastElementChild, since: since }); }
     row.addEventListener('click', function () {
       openSheet(item.station, dev, item.idx);
     });
@@ -2225,15 +2704,100 @@
   /* =========================================================
    * 桩详情抽屉
    * ========================================================= */
+  var timerKey='shzu.web.starts.v1', timeline=null, rankLimit=40, selectedClock=null;
+  try {timeline=JSON.parse(localStorage.getItem(timerKey));if(!timeline||!timeline.starts)timeline=null;}catch(_){}
+  function observeClock(snap){
+    if(!global.PortClock)return;
+    if(!snap||snap.demo||snap.from_sw_cache)return;
+    var next=global.PortClock.observe(timeline,snap,Date.now());
+    if(!next||timeline===next)return;
+    timeline=next;
+    try{localStorage.setItem(timerKey,JSON.stringify(next));}catch(_){}
+  }
+  function clockOK(){
+    var s=state.snapshot,age=timeline?Date.now()-timeline.at:Infinity;
+    return s&&!s.demo&&!s.stale&&!s.from_sw_cache&&timeline&&Date.parse(s.data_at)===timeline.at&&age>=-60000&&age<=global.PortClock.GAP;
+  }
+  function fillFilter(box,values,label){
+    var old=box.value;
+    box.textContent='';box.add(new Option(label,''));
+    values.forEach(function(name,id){box.add(new Option(name,id));});
+    if(values.has(old))box.value=old;
+  }
+  function updateElapsed(){
+    var now=Date.now(),ok=clockOK();
+    if(selectedClock&&!dom.sheetMask.hidden){
+      var since=ok&&timeline.starts[selectedClock.key];
+      selectedClock.text.textContent=since&&since===selectedClock.start?U.fmtDuration(Math.max(0,now-since)):'状态已变化或数据过期，请重新查看';
+    }
+    if(state.view!=='ports'||q('rankPanel').hidden)return;
+    if(!ok){q('rankRows').textContent='等待最新有效采集，暂不计算时长';q('rankSize').textContent='';return;}
+    q('rankRows').querySelectorAll('[data-since]').forEach(function(n){n.textContent=U.fmtDuration(Math.max(0,now-Number(n.dataset.since)));});
+  }
+  function renderRank(){
+    if(!q('rankPanel')||!global.PortClock)return;
+    if(q('rankPanel').hidden)return;
+    var rows=q('rankRows'),camp=q('rankCampus'),source=q('rankSource');
+    var all=flattenPorts(state.snapshot);
+    scopeOptions('rank',all);
+    if(!clockOK()){updateElapsed();return;}
+    var ranked=all.filter(function(r){
+      if((camp.value&&camp.value!==r.campus.id)||(source.value&&source.value!==r.station.source_id)||r.dev.status!=='busy'||r.dev.feedback_flagged)return false;
+      r.since=timeline.starts[global.PortClock.keyOf(r.campus.id,r.station.id,r.dev)];
+      return !!r.since;
+    }).sort(function(a,b){return a.since-b.since||String(a.dev.id).localeCompare(String(b.dev.id));});
+    var block=document.createDocumentFragment();
+    ranked.slice(0,rankLimit).forEach(function(r,i){
+      var time=U.el('strong',{'data-since':String(r.since),text:U.fmtDuration(Math.max(0,Date.now()-r.since))});
+      var entry=U.el('button',{class:'timed-port',type:'button'},[
+        U.el('span',{class:'position',text:String(i+1)}),
+        U.el('span',{class:'place'},[U.el('b',{text:U.deviceCode(r.dev,r.idx)}),U.el('small',{text:r.station.name})]),time]);
+      entry.onclick=function(){openSheet(r.station,r.dev,r.idx);};
+      block.appendChild(entry);
+    });
+    q('rankSize').textContent=ranked.length+' 个端口';
+    if(!ranked.length)block.appendChild(U.el('p',{class:'hint-line',text:'该范围暂无可计时的占用端口'}));
+    if(ranked.length>rankLimit){
+      var more=U.el('button',{class:'btn btn-ghost',text:'再显示 40 个'});
+      more.onclick=function(){rankLimit+=40;renderRank();};block.appendChild(more);
+    }
+    rows.textContent='';rows.appendChild(block);
+  }
+  var portPanel='list';
+  function portMode(name){
+    if(!q('rankPanel')||!global.PortClock)return;
+    const changed=portPanel!==name;
+    if(changed){
+      portPanel=name;
+      state.ports.campus=state.ports.source=state.ports.status='all';
+      q(name+'Campus').value='';q(name+'Source').value='';
+      rankLimit=40;
+    }
+    q('normalPorts').hidden=name!=='list';
+    q('rankPanel').hidden=name!=='rank';
+    q('modeButtons').querySelectorAll('button').forEach(function(b){b.setAttribute('aria-pressed',String(name===b.dataset.mode));});
+    if(changed&&state.view==='ports')renderPorts(true);
+  }
+  function setupTimeTools(){
+    if(!q('rankPanel')||!global.PortClock)return;
+    document.querySelectorAll('[data-mode]').forEach(function(btn){btn.addEventListener('click',function(){
+      if(state.view!=='ports')navigate('ports');
+      portMode(btn.dataset.mode);
+    });});
+    ['listCampus','listSource'].forEach(id=>q(id).onchange=()=>{
+      state.ports.campus=q('listCampus').value||'all';
+      state.ports.source=q('listSource').value||'all';renderPorts(false)
+    });
+    ['rankCampus','rankSource'].forEach(function(id){q(id).onchange=function(){rankLimit=40;renderRank();};});
+    setInterval(function(){if(!document.hidden)updateElapsed();},1000);
+  }
   function openSheet(station, dev, idx) {
-    var sm = U.statusMeta(dev.status);
     var stText = statusLabelOf(dev);
     dom.sheetTitle.textContent = '桩 ' + U.deviceCode(dev, idx) + ' · ' + stText;
     var body = dom.sheetBody;
     body.innerHTML = '';
 
-    var pill = U.el('div', { class: 'sheet-status',
-      style: 'background:' + sm.dim + ';color:' + sm.color }, [stText]);
+    var pill = U.el('div', { class: 'sheet-status is-' + dev.status }, [stText]);
     body.appendChild(U.el('div', { style: 'padding:2px 0 8px' }, [pill]));
 
     var rows = [];
@@ -2911,289 +3475,6 @@
   }
 
   /* =========================================================
-   * 设置页
-   * ========================================================= */
-  function renderSettings() {
-    var relay = SHZU.relay || '';
-    dom.inputRelay.value = relay;
-    if (dom.inputTopic) { dom.inputTopic.value = SHZU.publicTopic || ''; }
-    buildRefreshGroup();
-    renderSettingsStatus();
-    dom.appVersionEl.textContent = SHZU.version;
-  }
-
-  function buildRefreshGroup() {
-    var group = dom.refreshGroup;
-    if (!group) { return; }
-    group.innerHTML = '';
-    var options = [
-      { sec: 15, label: '15 秒' },
-      { sec: 30, label: '30 秒' },
-      { sec: 60, label: '1 分钟' },
-      { sec: 120, label: '2 分钟' },
-      { sec: 0, label: '手动' }
-    ];
-    for (var i = 0; i < options.length; i++) {
-      (function (op) {
-        var btn = U.el('button', {
-          type: 'button',
-          class: 'seg-btn' + (state.settings.refreshSeconds === op.sec ? ' is-active' : ''),
-          'data-sec': op.sec,
-          text: op.label
-        });
-        btn.addEventListener('click', function () {
-          state.settings = SHZU.saveSettings({ refreshSeconds: op.sec });
-          scheduleAutoRefresh();
-          var acts = U.$$('#refreshGroup .seg-btn');
-          for (var k = 0; k < acts.length; k++) {
-            acts[k].classList.toggle('is-active', Number(acts[k].getAttribute('data-sec')) === op.sec);
-          }
-          dom.refreshHint.textContent = op.sec > 0 ? ('每 ' + op.sec + ' 秒自动刷新一次（后台标签页暂停）') : '已关闭自动刷新，只在下拉/点刷新时更新';
-        });
-        group.appendChild(btn);
-      })(options[i]);
-    }
-    dom.refreshHint.textContent = state.settings.refreshSeconds > 0
-      ? ('每 ' + state.settings.refreshSeconds + ' 秒自动刷新一次（后台标签页暂停）')
-      : '已关闭自动刷新，只在下拉/点刷新时更新';
-  }
-
-  function renderSettingsStatus() {
-    var kv = dom.settingsKv;
-    if (!kv) { return; }
-    kv.innerHTML = '';
-    var snap = state.snapshot;
-    var srcName = { 'same-origin': '同源（相对路径）', 'query': 'URL 参数 ?relay=', 'storage': 'localStorage / 设置页' }[SHZU.relaySource] || '未知';
-    var topicSrc = { 'default': 'App 内置默认值', 'query': 'URL 参数 ?topic=', 'storage': 'localStorage / 设置页' }[SHZU.publicTopicSource] || '未知';
-    var cloudSrc = { 'default': 'App 内置默认值', 'query': 'URL 参数 ?cloud=',
-                     'storage': 'localStorage / 设置页', 'storage-off': '已在设置页关闭',
-                     'query-off': '本次用 ?cloud=off 关闭',
-                     /* 用根域名打开时自动识别，用户没配过任何东西 */
-                     'same-origin': '当前域名（同源，自动识别）' }[SHZU.publicCloudSource] || '未配置';
-    var cloudText = SHZU.publicCloud
-      ? (SHZU.publicCloud + '（' + cloudSrc + '）')
-      : ('未启用（只走 ntfy；' + cloudSrc + '）');
-    var stateText;
-    if (!snap) {
-      stateText = state.lastError ? '获取失败' : '未加载';
-    } else if (state.source === 'public-feed') {
-      // 公共频道有两条路：自己的域名（Cloudflare Worker）优先，失败才退 ntfy。
-      // 界面上必须说清是哪一条 —— 两条路的配额/新鲜度完全不同，出问题时
-      // 「到底走的哪个」是第一个要确认的事。
-      if (snap && snap.public_feed_from === 'cloud') {
-        stateText = '公共频道（自己的域名）' + (isStaleSnapshot(snap) ? ' · 可能过期' : '');
-      } else {
-        stateText = '公共频道（ntfy.sh）' + (isStaleSnapshot(snap) ? ' · 可能过期' : '');
-      }
-    } else if (state.source === 'sw-cache') {
-      stateText = '离线缓存（Service Worker）' + (isStaleSnapshot(snap) ? ' · 可能过期' : '');
-    } else if (state.source === 'cache') {
-      stateText = '离线缓存（本地）' + (isStaleSnapshot(snap) ? ' · 可能过期' : '');
-    } else {
-      stateText = 'relay 实时' + (isStaleSnapshot(snap) ? ' · 可能过期' : '');
-    }
-    var rows = [
-      ['数据状态', stateText],
-      ['公共频道', SHZU.publicTopic + '（' + topicSrc + '）'],
-      ['云中转', cloudText],
-      ['relay 地址', SHZU.relay || '同源（相对路径）'],
-      ['relay 来源', srcName],
-      ['采集时间', snap && snap.data_at ? (U.fmtDateTime(snap.data_at) + '（' + U.fmtAgo(snap.data_at) + '）') : '—'],
-      ['聚合时间', snap && snap.generated_at ? U.fmtDateTime(snap.generated_at) : '—'],
-      ['总桩数', snap ? String(snap.totals.total) : '—'],
-      ['服务版本', (snap && snap.source && snap.source.collector) || '—']
-    ];
-    for (var i = 0; i < rows.length; i++) {
-      kv.appendChild(U.el('div', { class: 'kv' }, [
-        U.el('dt', { text: rows[i][0] }),
-        U.el('dd', { text: rows[i][1] })
-      ]));
-    }
-  }
-
-  function setRelayHint(text, cls) {
-    var hint = dom.relayStatus;
-    hint.textContent = text || '';
-    hint.className = 'hint-line' + (cls ? ' ' + cls : '');
-  }
-
-  function setTopicHint(text, cls) {
-    var hint = dom.topicStatus;
-    if (!hint) { return; }
-    hint.textContent = text || '';
-    hint.className = 'hint-line' + (cls ? ' ' + cls : '');
-  }
-
-  /* 公共频道 topic 就是「频道名」，改它等于换一个数据来源。
-   * 写完必须重新加载，否则界面上还是旧频道的数据。 */
-  function applyTopic(topic, source) {
-    SHZU.publicTopic = topic;
-    SHZU.publicTopicSource = source || 'storage';
-    if (SHZU.publicFeed) { SHZU.publicFeed.topic = topic; }
-    state.snapshot = null;
-    state.rawSnapshot = null;
-    state.source = 'none';
-    state.lastError = null;
-    renderSettingsStatus();
-    loadSnapshot({ silent: false }).then(function () {
-      renderSettingsStatus();
-    });
-  }
-
-  function doSaveTopic() {
-    var raw = String(dom.inputTopic.value || '').trim().replace(/^\/+|\/+$/g, '');
-    if (!raw) {
-      setTopicHint('topic 不能为空。想恢复默认点「恢复默认」。', 'is-err');
-      return;
-    }
-    if (!SHZU.validTopic(raw)) {
-      setTopicHint('topic 只能用字母、数字、下划线和短横线，长度 1-64。', 'is-err');
-      return;
-    }
-    SHZU.lsSet(SHZU.storeKey.topic, raw);
-    dom.inputTopic.value = raw;
-    setTopicHint('已保存频道：' + raw + '，正在重新加载…', 'is-ok');
-    applyTopic(raw, 'storage');
-    toast('频道已保存');
-  }
-
-  function doTestTopic() {
-    var raw = String(dom.inputTopic.value || '').trim().replace(/^\/+|\/+$/g, '');
-    if (!raw || !SHZU.validTopic(raw)) {
-      setTopicHint('topic 格式不对，检查一下再测。', 'is-err');
-      return;
-    }
-    if (!SHZU.publicFeed) {
-      setTopicHint('公共频道模块没加载（publicfeed.js 缺失）。', 'is-err');
-      return;
-    }
-    setTopicHint('正在读频道 ' + raw + ' …', 'is-busy');
-    SHZU.publicFeed.fetchSnapshot(raw, { timeout: 12000, attachmentTimeout: 20000 }).then(function (snap) {
-      var t = snap.totals;
-      setTopicHint('✅ 频道可用：' + snap.campuses.length + ' 个校区、' + t.total +
-        ' 个端口（空闲 ' + t.free + '），采集于 ' + U.fmtAgo(snap.data_at) +
-        '。注意：点「保存」才会切过去。', 'is-ok');
-      toast('频道连通');
-    }).catch(function (err) {
-      var tip = '';
-      if (err && err.kind === 'empty') {
-        tip = ' —— 频道存在但还没有数据，检查平板的 publish.py 是否在跑、topic 是否一致。';
-      } else if (err && err.kind === 'network') {
-        tip = ' —— 连不上 ntfy.sh，检查网络。';
-      }
-      setTopicHint('❌ 读取失败：' + ((err && err.message) || '未知错误') + tip, 'is-err');
-      toast('频道读取失败');
-    });
-  }
-
-  function doResetTopic() {
-    SHZU.lsDel(SHZU.storeKey.topic);
-    var def = SHZU.defaultTopic || (SHZU.publicFeed && SHZU.publicFeed.topic) || SHZU.publicTopic;
-    dom.inputTopic.value = def;
-    setTopicHint('已恢复内置默认频道。', 'is-ok');
-    applyTopic(def, 'default');
-    toast('已恢复默认频道');
-  }
-
-  function doSaveRelay() {
-    var raw = String(dom.inputRelay.value || '').trim();
-    if (raw && !/^https?:\/\//i.test(raw)) { raw = 'http://' + raw; }
-    raw = SHZU.trimSlash(raw);
-    if (raw) {
-      SHZU.lsSet(SHZU.storeKey.relay, raw);
-      SHZU.relay = raw;
-      SHZU.relaySource = 'storage';
-    } else {
-      SHZU.lsDel(SHZU.storeKey.relay);
-      SHZU.relay = '';
-      SHZU.relaySource = 'same-origin';
-    }
-    setRelayHint('已保存：' + (SHZU.relay || '同源（相对路径）') + '，正在重新加载数据…', 'is-ok');
-    state.snapshot = null;
-    state.rawSnapshot = null;
-    state.source = 'none';
-    state.lastError = null;
-    renderSettingsStatus();
-    loadSnapshot({ silent: false }).then(function () {
-      setRelayHint('已连接，数据已更新。', 'is-ok');
-      renderSettingsStatus();
-    });
-    toast('数据源已保存');
-  }
-
-  function doTestRelay() {
-    var raw = String(dom.inputRelay.value || '').trim();
-    if (raw && !/^https?:\/\//i.test(raw)) { raw = 'http://' + raw; }
-    raw = SHZU.trimSlash(raw);
-    var base = raw || '';
-    var label = base || '同源';
-    setRelayHint('正在测试 ' + label + ' /api/health …', 'is-busy');
-    api.health(base).then(function (res) {
-      var d = res.data;
-      var extra = '';
-      if (d && typeof d === 'object') {
-        var bits = [];
-        if (d.ok !== undefined) { bits.push('ok=' + d.ok); }
-        if (d.version) { bits.push('版本 ' + d.version); }
-        if (d.uptime_s !== undefined) { bits.push('运行 ' + Math.round(d.uptime_s) + 's'); }
-        if (d.last_ingest_at || d.last_collect_at) { bits.push('上次采集 ' + U.fmtAgo(d.last_ingest_at || d.last_collect_at)); }
-        if (d.consecutive_failures !== undefined) { bits.push('连续失败 ' + d.consecutive_failures); }
-        extra = bits.length ? '（' + bits.join('，') + '）' : '';
-      }
-      setRelayHint('✅ 连通 ' + label + '，HTTP ' + res.status + extra + '。注意：测试不会自动保存，点「保存」才会生效。', 'is-ok');
-      toast('连通成功');
-    }).catch(function (err) {
-      var tip = '';
-      if (err && err.kind === 'network') {
-        tip = ' —— 常见原因：relay 没启动 / IP 不对 / 手机和平板不在同一 WiFi / 被防火墙拦截。';
-        if (global.location.protocol === 'https:' && base.indexOf('http://') === 0) {
-          tip += ' 另外 HTTPS 页面不能直连 http 地址（混合内容会被浏览器拦截），请改用同源或 https 地址。';
-        }
-      }
-      setRelayHint('❌ 连接失败：' + (err.message || '未知错误') + tip, 'is-err');
-      toast('连接失败');
-    });
-  }
-
-  function doResetRelay() {
-    SHZU.lsDel(SHZU.storeKey.relay);
-    SHZU.relay = '';
-    SHZU.relaySource = 'same-origin';
-    dom.inputRelay.value = '';
-    setRelayHint('已恢复为同源相对路径。', 'is-ok');
-    renderSettingsStatus();
-    toast('已恢复默认');
-  }
-
-  function doClearCache() {
-    api.clearCaches();
-    SHZU.lsDel(BUFFER_KEY);
-    state.buffer = [];
-    dom.maintHint.textContent = '本地缓存已清除。页面即将重新加载…';
-    setTimeout(function () { global.location.reload(); }, 600);
-  }
-
-  function doUpdateSW() {
-    if (!global.navigator.serviceWorker) {
-      dom.maintHint.textContent = '当前浏览器不支持 Service Worker（离线缓存不可用，但页面功能正常）。';
-      return;
-    }
-    dom.maintHint.textContent = '正在检查 Service Worker 更新…';
-    global.navigator.serviceWorker.getRegistration().then(function (reg) {
-      if (!reg) {
-        dom.maintHint.textContent = '尚未注册 Service Worker（首次访问后会自动注册）。';
-        return;
-      }
-      return reg.update().then(function () {
-        dom.maintHint.textContent = '检查完成。若有新版本，刷新页面即可生效。';
-        toast('已检查更新');
-      });
-    }).catch(function (e) {
-      dom.maintHint.textContent = '检查更新失败：' + (e && e.message ? e.message : e);
-    });
-  }
-
-  /* =========================================================
    * 下拉刷新
    * ========================================================= */
   var ptrState = { startY: 0, pulling: false, dist: 0, threshold: 68 };
@@ -3206,6 +3487,14 @@
     document.addEventListener('touchstart', function (ev) {
       if (ev.touches.length !== 1) { return; }
       if (dom.sheetMask && !dom.sheetMask.hidden) { return; }
+      // 这两行交给 WebView 自然滚动。否则顶部斜滑只要有一点下移，
+      // document 的 touchmove 就会 preventDefault，横向滚动也一起被取消。
+      if ((dom.portCampusChips && dom.portCampusChips.contains(ev.target)) ||
+          (dom.portSourceChips && dom.portSourceChips.contains(ev.target))) {
+        ptrState.pulling = false;
+        ptrState.dist = 0;
+        return;
+      }
       if (scroller.scrollTop > 2) { ptrState.pulling = false; return; }
       ptrState.startY = ev.touches[0].clientY;
       ptrState.pulling = true;
@@ -3272,9 +3561,7 @@
     if (!('serviceWorker' in global.navigator)) { return; }
     if (global.location.protocol !== 'http:' && global.location.protocol !== 'https:') { return; }
     try {
-      global.navigator.serviceWorker.register('sw.js', { scope: './' }).then(function (reg) {
-        reg.addEventListener && reg.addEventListener('updatefound', function () {});
-      }).catch(function () {});
+      global.navigator.serviceWorker.register('sw.js', { scope: './' }).catch(function () {});
     } catch (e) {}
   }
 
@@ -3286,7 +3573,6 @@
       topbar: q('topbar'),
       brandSub: q('brandSub'),
       btnRefresh: q('btnRefresh'),
-      btnSettings: q('btnSettings'),
       btnBannerRetry: q('btnBannerRetry'),
       btnEmptyRetry: q('btnEmptyRetry'),
       btnErrorRetry: q('btnErrorRetry'),
@@ -3310,6 +3596,19 @@
       freePorts: q('freePorts'),
       freePortsHint: q('freePortsHint'),
       freePortsMore: q('freePortsMore'),
+      stationFree: q('stationFree'),
+      alertsBox: q('alertsBox'),
+      alertsHint: q('alertsHint'),
+      alertsList: q('alertsList'),
+      hourCard: q('hourCard'),
+      hourCampus: q('hourCampus'),
+      hourBars: q('hourBars'),
+      hourAxis: q('hourAxis'),
+      hourStatus: q('hourStatus'),
+      hourTip: q('hourTip'),
+      hourHistLab: q('hourHistLab'),
+      hourHistVal: q('hourHistVal'),
+      hourNowVal: q('hourNowVal'),
       portStatusGroup: q('portStatusGroup'),
       portCampusChips: q('portCampusChips'),
       portSourceChips: q('portSourceChips'),
@@ -3341,15 +3640,6 @@
       chartFoot: q('chartFoot'),
       historyHint: q('historyHint'),
       fleetTotals: q('fleetTotals'),
-      inputRelay: q('inputRelay'),
-      relayStatus: q('relayStatus'),
-      inputTopic: q('inputTopic'),
-      topicStatus: q('topicStatus'),
-      refreshGroup: q('refreshGroup'),
-      refreshHint: q('refreshHint'),
-      settingsKv: q('settingsKv'),
-      maintHint: q('maintHint'),
-      appVersionEl: q('appVersion'),
       sheetMask: q('sheetMask'),
       sheetTitle: q('sheetTitle'),
       sheetBody: q('sheetBody'),
@@ -3358,7 +3648,6 @@
       guideStep: q('guideStep'),
       btnGuideNext: q('btnGuideNext'),
       btnGuideWait: q('btnGuideWait'),
-      btnShowGuide: q('btnShowGuide'),
       // 通用确认弹窗（反馈提交确认）
       confirmMask: q('confirmMask'),
       confirmTitle: q('confirmTitle'),
@@ -3377,6 +3666,8 @@
   }
 
   function bindEvents() {
+    setupTimeTools();
+    bindHourCampus();
     dom.btnRefresh.addEventListener('click', function () {
       var p = loadSnapshot({});
       if (state.view === 'history') { p = Promise.all([p, loadHistory({})]); }
@@ -3384,7 +3675,6 @@
         if (!state.lastError) { toast('已刷新'); }
       });
     });
-    dom.btnSettings.addEventListener('click', function () { navigate('settings'); });
 
     var retry = function () { loadSnapshot({}); };
     if (dom.btnBannerRetry) { dom.btnBannerRetry.addEventListener('click', retry); }
@@ -3408,41 +3698,9 @@
       });
     }
 
-    U.$$('.tab').forEach(function (tab) {
-      tab.addEventListener('click', function () {
-        var v = tab.getAttribute('data-tab');
-        // 已经在这一页：什么都不做。
-        // 2026-10-23 用户报的 bug —— 这里原来写的是 `if (v !== 'home') navigate('home')`，
-        // 于是在「端口」页再点一次「端口」会被弹回总览。总览以外的页签点第二下
-        // 应该是空操作；从校区/源详情这种子页面点「总览」仍然要回首页（state.view 不是 home）。
-        if (state.view === v) { return; }
-        navigate(v);
-      });
-    });
+    bindWebTabBar(q('tabbar'));
 
     q('btnBackCampus').addEventListener('click', function () { navigate('home'); });
-
-    q('btnSaveRelay').addEventListener('click', doSaveRelay);
-    q('btnTestRelay').addEventListener('click', doTestRelay);
-    q('btnResetRelay').addEventListener('click', doResetRelay);
-
-    var saveTopic = q('btnSaveTopic');
-    if (saveTopic) { saveTopic.addEventListener('click', doSaveTopic); }
-    var testTopic = q('btnTestTopic');
-    if (testTopic) { testTopic.addEventListener('click', doTestTopic); }
-    var resetTopic = q('btnResetTopic');
-    if (resetTopic) { resetTopic.addEventListener('click', doResetTopic); }
-
-    q('btnClearCache').addEventListener('click', doClearCache);
-    q('btnUpdateSW').addEventListener('click', doUpdateSW);
-    // 设置页「重新查看使用手册」：点开就是完整两页流程（含 10 秒等待），
-    // 和首次安装完全一致，方便用户复查或给同学演示。
-    if (dom.btnShowGuide) {
-      dom.btnShowGuide.addEventListener('click', function () {
-        showGuide();
-        toast('使用手册');
-      });
-    }
 
     q('btnSheetClose').addEventListener('click', closeSheet);
     dom.sheetMask.addEventListener('click', function (ev) {
@@ -3537,7 +3795,7 @@
       var t = U.parseTime(state.snapshot && state.snapshot.data_at);
       var age = t === null ? Infinity : Date.now() - t;
       if (age > Math.max(30000, (state.settings.refreshSeconds || 60) * 1000 * 0.9)) {
-        if (state.view !== 'settings') { loadSnapshot({ silent: true }); }
+        loadSnapshot({ silent: true });
       }
     });
 
@@ -3649,3 +3907,248 @@
     toast: toast
   };
 })(window);
+
+;(()=>{
+'use strict'
+'use strict'
+const catalog=[["中区",[["zhongqu-01","中区16-17号公寓"],["zhongqu-02","中区7号公寓南侧"]]],["北区",[["beiqu-01","北区14号公寓"],["beiqu-03","北区（充充充充电桩-铭创电子）"],["beiqu-04","北区浴室"],["beiqu-05","北区9号公寓"]]],["东区",[["dongqu-01","东区5号公寓（二段）"],["dongqu-02","东区西门"],["dongqu-03","东区（充充充充电桩-铭创电子）"]]],["北苑新区",[["beiyuan-01","北苑新区"],["beiyuan-02","北苑新区（充充充充电桩-铭创电子）"],["beiyuan-03","北苑新区（充充充充电桩-铭创电子）"]]],["南区",[["nanqu-01","南区（充充充充电桩-铭创电子）"]]],["将军山校区",[["jiangjunshan-01","图书馆"],["jiangjunshan-02","图书馆快充"],["jiangjunshan-03","图书馆慢充"],["jiangjunshan-04","将军山图书馆东侧"],["jiangjunshan-05","将军山图书馆西侧"],["jiangjunshan-06","将军山校区1号公寓"],["jiangjunshan-07","将军山校区1号公寓汽充"],["jiangjunshan-08","将军山校区4号公寓"],["jiangjunshan-09","将军山校区4号公寓汽充"],["jiangjunshan-10","将军山校区5号公寓"],["jiangjunshan-12","将军山校区城环学院西侧"],["jiangjunshan-13","将军山校区城环学院西侧汽充"],["jiangjunshan-14","将军山校区文艺学院西侧汽充"],["jiangjunshan-15","将军山校区能材学院"]]]]
+const types=['功能异常','数据问题','界面显示','改进建议','其他']
+const directions=['东','东南','南','西南','西','西北','北','东北']
+const stations=catalog.flatMap(([campus,sites])=>sites.map(([id,name])=>({campus,id,name:name+(sites.filter(x=>x[1]===name).length>1?' · '+id.split('-').pop():'')})))
+const fields=[['zones','校区集中充电区总数','例如 3'],['zone','本充电区名称','例如 16 号公寓北棚'],['count','本区充电机数量','例如 12'],['numbers','机器编号','例如 1-8、10-13'],['entrance','入口与路线','例如 北门右转 30 米'],['landmark','附近建筑物','例如 明德食堂']]
+const layouts=['南北向','东西向','两种都有','其他']
+function clean(d){
+ if(!d||typeof d!=='object')throw Error('请检查表单')
+ function str(k,n=80,min=0){
+  if(d[k]!=null && typeof d[k]!=='string' && !(['zones','count'].includes(k)&&Number.isInteger(d[k])))throw Error('请检查字段格式')
+  const v=String(d[k]??'').trim()
+  if(v.length<min||v.length>n)throw Error('请检查'+((fields.find(f=>f[0]===k)||[])[1]||({message:'问题描述（5–800 字）',contact:'联系方式',note:'备注'})[k]||'表单'))
+  return v
+ }
+ if(d.kind==='feedback'&&types.includes(d.type))return {kind:d.kind,type:d.type,message:str('message',800,5),contact:str('contact')}
+ if(d.kind!=='guide')throw Error('请检查表单')
+ const r={kind:'guide',campus:str('campus'),station:str('station'),direction:str('direction'),layout:str('layout'),note:str('note',200)}
+ const site=stations.find(s=>s.id===r.station)
+ if(r.station&&(!site||(r.campus&&r.campus!==site.campus)))throw Error('请检查站点与校区')
+ if(site)r.campus=site.campus
+ if(r.campus&&!catalog.some(([name])=>name===r.campus))throw Error('请检查校区')
+ if((r.direction&&!directions.includes(r.direction))||(r.layout&&!layouts.includes(r.layout)))throw Error('请检查方位和排列方向')
+ for(const [k] of fields)r[k]=str(k,k==='entrance'?160:80)
+ for(const k of ['zones','count'])if(r[k]){
+  if(!/^[1-9][0-9]{0,2}$/.test(r[k]))throw Error('数量应为 1–999 的整数')
+  r[k]=Number(r[k])
+ }
+ if(!Object.keys(r).some(k=>k!=='kind'&&r[k]))throw Error('所有项目均选填，请至少分享一条信息')
+ return r
+}
+function eligible(pref,now){return pref.visits>=3&&!pref.done&&!(pref.until>now)}
+function pending(ids){return stations.filter(s=>!ids.includes(s.id))}
+function summarize(rows){
+ const groups=new Map()
+ for(const row of rows){
+  if(row.state==='rejected'||row.kind!=='guide')continue
+  const s=stations.find(x=>x.id===row.station)
+  if(!s)continue
+  const key=s&&row.zone?s.id+':'+row.zone.replace(/\s/g,''):'partial:'+unique
+  const g=groups.get(key)||{campus:s?s.campus:area,station:s?s.name:"站点未填",zone:row.zone||"区域未填",layouts:[],reports:0,approved:0,counts:[],zones:[],numbers:[],directions:[],entrances:[],landmarks:[]}
+  g.reports++;if(row.state==='approved')g.approved++
+  for(const [k,v] of Object.entries({layouts:row.layout,counts:row.count,zones:row.zones,numbers:row.numbers,directions:row.direction,entrances:row.entrance,landmarks:row.landmark})){
+   if(v&&!g[k].includes(v))g[k].push(v)
+  }
+  groups.set(key,g)
+ }
+ return Array.from(groups.values())
+}
+
+const endpoint=window.COMMUNITY_URL||(['localhost','127.0.0.1'].includes(location.hostname)?'/community':'')
+const el=id=>document.getElementById(id)
+const platform='web'
+const prefKey='shzu.community.invite.v1'
+function get(k){try{return JSON.parse(localStorage.getItem(k))||{}}catch{return {}}}
+function set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}
+const pref=get(prefKey)
+pref.visits=(Number(pref.visits)||0)+1
+set(prefKey,pref)
+async function call(body){
+ if(body.action==='submit'){
+  // Random installation ID is a soft quota bucket, not proof of identity.
+  const storage='shzu.report.client.v1'
+  let device
+  try{device=localStorage.getItem(storage)}catch{}
+  if(!device){
+   device=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
+   try{localStorage.setItem(storage,device)}catch{}
+  }
+  body.device=device
+ }
+ if(!endpoint)throw Error('尚未配置反馈服务，请稍后再试')
+ const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),12000)
+ try{
+  const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctrl.signal,credentials:'omit',cache:'no-store'})
+  if(!r.ok)throw Error('服务暂不可用')
+  const result=await r.json()
+  if(!result.ok)throw Error(result.error||'提交失败')
+  return result
+ }finally{clearTimeout(timer)}
+}
+const box=el('communityDialog'),form=el('communityForm')
+let mode='',key='',busy=false,available=stations
+function dismissDialog(){
+ if(typeof box.close==='function')box.close()
+ else box.removeAttribute('open')
+}
+function close(){
+ if(busy)return
+ if(mode==='invite'){pref.until=Date.now()+7*86400000;set(prefKey,pref)}
+ dismissDialog()
+}
+function field(label,name,values,hint,max=80){
+ const wrap=document.createElement('label')
+ wrap.textContent=label
+ const input=document.createElement(values?'select':['message','note','entrance'].includes(name)?'textarea':'input')
+ input.name=name
+ if(values&&mode==='guide')input.add(new Option('不确定 / 跳过',''))
+ if(values)for(const item of values)input.add(new Option(item.name||item,item.id||item))
+ else{input.placeholder=hint;input.maxLength=max}
+ if(name==='zones'||name==='count')input.inputMode='numeric'
+ input.required=mode!=='guide'&&!['note','contact'].includes(name)
+ wrap.append(input);el('communityFields').append(wrap)
+ return input
+}
+function open(next,sites=stations){
+ mode=next;available=sites;key=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)
+ el('communityFields').replaceChildren()
+ el('communityError').textContent=''
+ el('communityTitle').textContent=mode==='feedback'?'问题反馈':mode==='invite'?'一起完善充电地图':'完善充电区位置'
+ el('communityIntro').textContent=mode==='invite'?'还有 '+sites.length+' 个站点缺少指路信息。熟悉其中一个？欢迎补充入口和附近地标。':mode==='guide'?'全部选填，知道哪项就填哪项。排列方向指一排充电桩的走向，地标方位指充电区相对建筑的位置。':'请描述遇到的问题，不要填写密码或学号。联系方式仅用于跟进。'
+ el('communityCancel').textContent=mode==='invite'?'暂时不了':'取消'
+ el('communitySend').textContent=mode==='invite'?'参与完善':'提交'
+ if(mode==='feedback'){
+  field('问题类型','type',types)
+  field('问题描述','message',null,'请描述发生了什么，至少 5 个字',800)
+  field('联系方式（选填）','contact',null,'邮箱或微信号')
+ }else if(mode==='guide'){
+  const c=field('校区','campus',[...new Set(sites.map(s=>s.campus))])
+  const st=field('站点','station',[])
+  c.onchange=()=>{st.textContent='';st.add(new Option('不确定 / 跳过',''));for(const s of sites.filter(s=>!c.value||s.campus===c.value))st.add(new Option((c.value?'':s.campus+' · ')+s.name,s.id))}
+  c.onchange()
+  for(const [k,l,h] of fields)field(l,k,null,h,k==='entrance'?160:80)
+  field('充电桩排列方向','layout',layouts)
+  field('相对附近建筑的方位','direction',directions)
+  field('补充说明（选填）','note',null,'例如 雨棚下第二排',200)
+ }
+ if(!box.open){
+  if(typeof box.showModal==='function')box.showModal()
+  else box.setAttribute('open','')
+ }
+ box.scrollTop=0
+}
+box.oncancel=e=>{e.preventDefault();close()}
+el('communityCancel').onclick=close
+el('communityFeedback').onclick=()=>open('feedback')
+el('communityGuide').onclick=()=>open('guide')
+form.oninput=()=>{if(!busy)key=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)}
+form.onsubmit=async e=>{
+ e.preventDefault()
+ if(busy)return
+ if(mode==='invite'){open('guide',available);return}
+ try{
+  const data=clean({...Object.fromEntries(new FormData(form)),kind:mode})
+  busy=true;el('communitySend').disabled=true;el('communityFields').inert=true
+  el('communityError').textContent='提交中…'
+  await call({action:'submit',data,platform,key})
+  if(mode==='guide'){pref.done=true;set(prefKey,pref)}
+  dismissDialog()
+  el('communityResult').textContent=mode==='guide'?'谢谢，位置信息已提交审核。':'反馈已收到，谢谢你的建议。'
+  if(!el('communityResult').offsetWidth)window.alert(el('communityResult').textContent)
+ }catch(err){el('communityError').textContent=err.name==='TypeError'||err.name==='AbortError'?'网络异常，请稍后重试':err.message||'服务暂不可用'}
+ finally{busy=false;el('communitySend').disabled=false;el('communityFields').inert=false}
+}
+if(platform==='web'){
+ const apply=t=>{
+  document.documentElement.dataset.theme=t
+  const meta=document.querySelector('meta[name=theme-color]');if(meta)meta.content=t==='light'?'#f0f4f8':'#0e131b'
+  document.querySelectorAll('[data-appearance]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.appearance===t)))
+  window.dispatchEvent(new Event('resize'))
+ }
+ for(const b of document.querySelectorAll('[data-appearance]'))b.onclick=()=>{set('shzu.appearance',b.dataset.appearance);apply(b.dataset.appearance)}
+ apply(get('shzu.appearance')==='light'?'light':'dark')
+}
+if(endpoint&&eligible(pref,Date.now()))setTimeout(async()=>{
+ try{
+  const sites=pending((await call({action:'status'})).ids)
+  if(sites.length&&!box.open&&!document.hidden&&(!location.hash||location.hash==='#home')&&!document.querySelector('.sheet-mask:not([hidden]),#guideMask:not([hidden]),#rateLimitMask:not([hidden]),dialog[open]'))open('invite',sites)
+ }catch{/* An unavailable service must not interrupt browsing. */}
+},2200)
+})()
+
+
+;(() => {
+ const form=document.getElementById('communityDialog')
+ const picker=document.createElement('dialog')
+ picker.id='mxPicker'
+ picker.setAttribute('aria-labelledby','mxTitle')
+ picker.innerHTML='<div class="mxHead"><h2 id="mxTitle"></h2><button type="button" aria-label="关闭" class="mxClose">×</button></div><div class="mxList"></div>'
+ document.body.append(picker)
+ const list=picker.querySelector('.mxList')
+ const title=picker.querySelector('h2')
+ const visible=d=>d.hasAttribute('open')
+ const sync=()=>document.documentElement.classList.toggle('mx-modal',visible(picker)||visible(form))
+ const watch=new MutationObserver(sync)
+ for(const d of [picker,form])watch.observe(d,{attributes:true,attributeFilter:['open']})
+ function dismiss(){
+  if(visible(picker)){picker.close();return true}
+  if(visible(form)){document.getElementById('communityCancel').click();return true}
+  return false
+ }
+ window.shzuDismissModal=dismiss
+ picker.querySelector('button').onclick=dismiss
+ picker.onclick=e=>{if(e.target===picker && !picker.getBoundingClientRect().toJSON)return
+  if(e.target===picker){const r=picker.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dismiss()}}
+ const names={listCampus:'选择校区',listSource:'选择数据来源',rankCampus:'选择校区',rankSource:'选择数据源',campus:'校区',station:'站点',direction:'相对附近建筑的方位',layout:'充电桩排列方向',type:'问题类型'}
+ // Original selects remain the sole source of truth, even after auto-refresh.
+ const bound=new WeakMap()
+ function enhance(s){
+  if(!s||!picker.showModal||bound.has(s))return
+  const b=document.createElement('button')
+  b.type='button';b.className='mxTrigger';b.setAttribute('aria-haspopup','dialog')
+  const name=names[s.id||s.name]||'请选择'
+  function refresh(){
+   b.textContent=s.options[s.selectedIndex]?.textContent||name; b.classList.toggle("filtered",!!s.value)
+   b.setAttribute('aria-label',name+'：'+b.textContent)
+   b.disabled=s.disabled||s.options.length===0
+  }
+  b.onclick=e=>{
+   e.preventDefault()
+   title.textContent=name
+   list.textContent=''
+   for(const o of s.options){
+    if(o.hidden)continue
+    const item=document.createElement('button')
+    item.type='button';item.textContent=o.textContent;item.disabled=o.disabled
+    item.setAttribute('aria-pressed',String(o.selected))
+    item.onclick=()=>{
+     if(Array.from(s.options).some(x=>x.value===o.value&&!x.disabled)){
+      s.value=o.value
+      s.dispatchEvent(new Event('input',{bubbles:true}))
+      s.dispatchEvent(new Event('change',{bubbles:true}))
+     }
+     picker.close();refresh()
+    }
+    list.append(item)
+   }
+   picker.showModal();sync()
+   const current=list.querySelector('[aria-pressed=true]')
+   if(current)current.scrollIntoView({block:'nearest'})
+  }
+  s.hidden=true;s.style.setProperty('display','none','important')
+  s.after(b);s.addEventListener('change',refresh)
+  new MutationObserver(refresh).observe(s,{childList:true,attributes:true,subtree:true})
+  bound.set(s,refresh);refresh()
+ }
+ for(const id of ['listCampus','listSource','rankCampus','rankSource'])enhance(document.getElementById(id))
+ const fields=document.getElementById('communityFields')
+ function controls(){fields.querySelectorAll('select').forEach(s=>{enhance(s);bound.get(s)?.()})}
+ new MutationObserver(controls).observe(fields,{childList:true})
+ controls();sync()
+})()
